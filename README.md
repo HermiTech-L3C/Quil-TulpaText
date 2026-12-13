@@ -1,3 +1,21 @@
+<p align="center">
+  <img src="docs/banner.png" alt="Quil: a quieter space to write. A native desktop text editor, written in Tulpa." width="100%">
+</p>
+
+<p align="center">
+  <a href="https://github.com/HermiTech-L3C/Quil-TulpaText/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/HermiTech-L3C/Quil-TulpaText/actions/workflows/ci.yml/badge.svg?branch=main"></a>
+  <a href="tulpa.json"><img alt="Version 0.1.0" src="https://img.shields.io/badge/version-0.1.0-5b7cfa"></a>
+  <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue"></a>
+  <a href="https://github.com/LoQiseaking69/Tulpa"><img alt="Written in Tulpa" src="https://img.shields.io/badge/written%20in-Tulpa%20%E2%89%A53.7-7a5cff"></a>
+  <a href="https://github.com/HermiTech-L3C/tulpa-ui"><img alt="Built on tulpa-ui 0.2" src="https://img.shields.io/badge/built%20on-tulpa--ui%200.2-3a8dde"></a>
+  <br>
+  <img alt="Platforms: Linux, macOS, Windows" src="https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-444">
+  <img alt="Ships with SephOS" src="https://img.shields.io/badge/ships%20with-SephOS-6f42c1">
+  <img alt="Tests: 22 passing" src="https://img.shields.io/badge/tests-22%20passing-2ea44f">
+  <img alt="Capabilities: fs, proc" src="https://img.shields.io/badge/capabilities-fs%20%C2%B7%20proc-555">
+  <a href="https://github.com/HermiTech-L3C"><img alt="HermiTech" src="https://img.shields.io/badge/by-HermiTech-0b1d3a"></a>
+</p>
+
 # Quil
 
 **A text editor for writing, written entirely in [Tulpa](https://github.com/LoQiseaking69/Tulpa) on

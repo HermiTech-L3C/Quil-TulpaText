@@ -2,3 +2,4 @@ tulpa_modules/
 tulpa.lock
 *.png
 !docs/screenshots/*.png
+!docs/*.png
