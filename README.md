@@ -11,6 +11,12 @@ you type, even what you never saved, until you save it. It runs anywhere tulpa-u
 tulpa main.rav [FILE[:LINE]]...        # no files: your last session comes back
 ```
 
+![Quil in the Night theme, with the Markdown look](docs/screenshots/night-theme.png)
+
+| Focus mode | Paper theme |
+|---|---|
+| ![Focus mode: everything but the current paragraph fades](docs/screenshots/focus-mode.png) | ![The Paper theme](docs/screenshots/paper-theme.png) |
+
 ## What makes it nice to write in
 
 - **A real page.** Proportional text wrapped at word boundaries in a centred column; narrow,
