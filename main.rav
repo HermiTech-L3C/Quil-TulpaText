@@ -1,0 +1,11 @@
+# Quil: a text editor for writing, in Tulpa on tulpa-ui.
+#
+#   tulpa main.rav [FILE[:LINE]]...     with no files, the last session comes back
+#
+# The window comes from tulpa-ui-desktop; everything else is in src/.
+
+import "tulpa-ui-desktop" as desktop
+from "src/app" import make_quil
+
+let made = make_quil(ARGS)
+made[1].run(desktop.Window(background: made[0].theme().bg))

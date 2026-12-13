@@ -1,0 +1,180 @@
+# Soft wrapping for proportional text, and the light Markdown look.
+#
+# Character advances come from the backend once per character (and per weight), so wrapping,
+# caret placement and hit testing all run in Tulpa without a round trip per line. A logical line
+# wraps into rows at spaces (a word longer than the row breaks inside the word). `breaks` are the
+# columns where rows start, plus the line length at the end: [0, 31, 64, 80].
+
+struct Metrics {
+    measure: fn                  # (text, size, weight, family) -> [w, h]
+    size: float = 17.0
+    family: any = nil
+    _w: dict = {}
+    _bw: dict = {}
+
+    fn reset(self, size, family) {
+        self.size = float(size)
+        self.family = family
+        self._w = {}
+        self._bw = {}
+    }
+
+    # advance of one character (bold or regular)
+    fn w(self, ch, bold = false) {
+        let t = if bold { self._bw } else { self._w }
+        let hit = t.get(ch)
+        if hit != nil { return hit }
+        let m = self.measure(if ch == "\t" { "    " } else { ch }, self.size, if bold { "bold" } else { "normal" }, self.family)
+        let v = float(m[0])
+        t[ch] = v
+        v
+    }
+
+    # width of text[a..b] of a line whose bold ranges are `bold` ([[start, end], ...])
+    fn width(self, line, a, b, bold = []) {
+        let x = 0.0
+        let i = a
+        while i < b {
+            x += self.w(line[i], _in(bold, i))
+            i += 1
+        }
+        x
+    }
+
+    # the column nearest to x pixels from the start of text[a..b]
+    fn col_at_x(self, line, a, b, x, bold = []) {
+        let acc = 0.0
+        let i = a
+        while i < b {
+            let cw = self.w(line[i], _in(bold, i))
+            if x < acc + cw / 2 { return i }
+            acc += cw
+            i += 1
+        }
+        b
+    }
+}
+
+fn _in(ranges, i) {
+    for r in ranges { if i >= r[0] and i < r[1] { return true } }
+    false
+}
+
+# Row start columns for a line in `maxw` pixels.
+fn wrap_line(line, maxw, m, bold = []) {
+    let n = len(line)
+    let breaks = [0]
+    if n == 0 { breaks.push(0); return breaks }
+    let start = 0
+    let x = 0.0
+    let last_space = -1
+    let i = 0
+    while i < n {
+        let ch = line[i]
+        let cw = m.w(ch, _in(bold, i))
+        if x + cw > maxw and i > start {
+            # break after the last space in this row, or here inside a long word
+            let at = if last_space >= start { last_space + 1 } else { i }
+            breaks.push(at)
+            start = at
+            last_space = -1
+            x = m.width(line, start, i, bold)
+            continue
+        }
+        if ch == " " { last_space = i }
+        x += cw
+        i += 1
+    }
+    breaks.push(n)
+    breaks
+}
+
+# ---- light Markdown look ----
+
+# Span kinds: heading, strong, em, code, quote, bullet, link, rule. Returns [[start, end, kind]].
+fn md_spans(line) {
+    let n = len(line)
+    let t = line.lstrip()
+    let ind = n - len(t)
+    if t.starts_with("#") {
+        let k = 0
+        while k < len(t) and t[k] == "#" { k += 1 }
+        if k <= 6 and (k == len(t) or t[k] == " ") { return [[0, n, "heading"]] }
+    }
+    if t.starts_with(">") { return [[0, n, "quote"]] }
+    if t == "---" or t == "***" or t == "___" { return [[0, n, "rule"]] }
+    let out = []
+    if t.starts_with("- ") or t.starts_with("* ") or t.starts_with("+ ") or t.starts_with("[ ] ") or t.starts_with("[x] ") {
+        out.push([ind, ind + 1, "bullet"])
+    } else {
+        let k = 0
+        while k < len(t) and t[k].is_digit() { k += 1 }
+        if k > 0 and k < len(t) - 1 and (t[k] == "." or t[k] == ")") and t[k + 1] == " " { out.push([ind, ind + k + 1, "bullet"]) }
+    }
+    let i = 0
+    while i < n {
+        let c = line[i]
+        if c == "`" {
+            let j = line[i + 1..n].find("`")
+            if j >= 0 { out.push([i, i + j + 2, "code"]); i = i + j + 2; continue }
+        }
+        if c == "*" and i + 1 < n and line[i + 1] == "*" {
+            let j = line[i + 2..n].find("**")
+            if j > 0 { out.push([i, i + j + 4, "strong"]); i = i + j + 4; continue }
+        }
+        if (c == "*" or c == "_") and i + 1 < n and line[i + 1] != " " and (i == 0 or line[i - 1] == " ") {
+            let j = line[i + 1..n].find(c)
+            if j > 0 { out.push([i, i + j + 2, "em"]); i = i + j + 2; continue }
+        }
+        if c == "[" {
+            let j = line[i..n].find("](")
+            if j > 0 {
+                let k = line[i + j..n].find(")")
+                if k > 0 { out.push([i, i + j + k + 1, "link"]); i = i + j + k + 1; continue }
+            }
+        }
+        if c == "h" and (line[i..min(n, i + 8)] == "https://" or line[i..min(n, i + 7)] == "http://") {
+            let j = i
+            while j < n and line[j] != " " { j += 1 }
+            out.push([i, j, "link"])
+            i = j
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
+# The bold ranges of a set of spans.
+fn bold_ranges(spans) {
+    spans.filter(|s| s[2] == "heading" or s[2] == "strong").map(|s| [s[0], s[1]])
+}
+
+# Counts for the status bar.
+fn word_count(text) {
+    let n = 0
+    let inword = false
+    for c in text.chars() {
+        let w = c.is_alpha() or c.is_digit() or c == "'" or c == "’"
+        if w and not inword { n += 1 }
+        inword = w
+    }
+    n
+}
+
+# Markdown headings (or "TITLE:" lines are not guessed): [{line, level, title}].
+fn outline(lines) {
+    let out = []
+    let fence = false
+    for i, line in enumerate(lines) {
+        let t = line.strip()
+        if t.starts_with("```") { fence = not fence; continue }
+        if fence or not t.starts_with("#") { continue }
+        let k = 0
+        while k < len(t) and t[k] == "#" { k += 1 }
+        if k > 6 or (k < len(t) and t[k] != " ") { continue }
+        let title = t[k..len(t)].strip()
+        if title != "" { out.push({"line": i, "level": k, "title": title}) }
+    }
+    out
+}

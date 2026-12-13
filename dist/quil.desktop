@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Quil
+GenericName=Text Editor
+Comment=Write and edit text: focus mode, themes, drafts that are never lost
+Exec=quil %F
+Icon=accessories-text-editor
+Terminal=false
+Categories=Office;TextEditor;Utility;
+MimeType=text/plain;text/markdown;
+StartupWMClass=tulpa-ui-host
+Keywords=text;editor;notes;writing;markdown;

@@ -1,0 +1,125 @@
+# Quil driven through tulpa-ui's Recorder: wrapping, lists, smart typography, session, files.
+import "tulpa-ui" as ui
+from "../src/app" import make_quil
+
+fn tmpdir() {
+    let d = f"/tmp/quil-test-{proc::pid()}-{crypto::random_hex(4)}"
+    os::mkdir(d)
+    d
+}
+
+fn start(args = [], state = nil, w = 900, h = 600) {
+    let st = if state == nil { tmpdir() } else { state }
+    let made = make_quil(args, w, h, true, st)
+    let rec = ui.Recorder(width: w, height: h)
+    made[1].backend = rec
+    rec.open("t", w, h)
+    made[1].render()
+    [made[0], made[1], rec, st]
+}
+fn run(t, f) { f(t[2]); t[1].step() }
+
+define_test!(long_paragraphs_wrap_and_arrows_move_by_row, {
+    let t = start()
+    let q = t[0]
+    let para = "word " * 80
+    run(t, |r| r.type_text(para))
+    let b = q.doc()
+    assert_eq!(b.line_count(), 1)
+    assert (q.total_rows(b) > 3)
+    run(t, |r| r.key("Home", ctrl: true))
+    run(t, |r| r.key("ArrowDown"))
+    assert_eq!(b.cur[0], 0)                  # still the same line, one row down
+    assert (b.cur[1] > 10)
+    run(t, |r| r.key("End"))
+    let row_end = b.cur[1]
+    assert (row_end < len(b.lines[0]))       # End goes to the end of the row, not the line
+})
+
+define_test!(lists_continue_and_end, {
+    let t = start()
+    let q = t[0]
+    run(t, |r| { r.type_text("- one"); r.key("Enter"); r.type_text("two"); r.key("Enter"); r.key("Enter") })
+    assert_eq!(q.doc().lines, ["- one", "- two", ""])
+    run(t, |r| { r.type_text("9. nine"); r.key("Enter"); r.type_text("ten") })
+    assert_eq!(q.doc().lines[-1], "10. ten")
+})
+
+define_test!(smart_typography, {
+    let t = start()
+    let q = t[0]
+    run(t, |r| { r.key("q", ctrl: true, shift: true); r.type_text("\"Hi,\" she said -- 'wait'...") })
+    assert_eq!(q.doc().lines[0], "“Hi,” she said — ‘wait’…")
+})
+
+define_test!(drafts_and_settings_survive_a_restart, {
+    let d = tmpdir()
+    let path = f"{d}/notes.txt"
+    write_file(path, "saved text")
+    let t = start([path])
+    let q = t[0]
+    run(t, |r| { r.key("End", ctrl: true); r.type_text(" plus edits"); r.key("n", ctrl: true); r.type_text("a brand new draft"); r.key("t", ctrl: true) })
+    assert_eq!(t[1].dispatch({"type": "close"}), false)    # quitting saves the session; nothing asked
+    let t2 = start([], t[3])
+    let q2 = t2[0]
+    assert_eq!(len(q2.docs), 2)
+    assert_eq!(q2.docs[0].text(), "saved text plus edits")
+    assert (q2.docs[0].dirty())
+    assert_eq!(q2.docs[1].text(), "a brand new draft")
+    assert_eq!(q2.theme_name, "paper")
+    assert_eq!(read_file(path), "saved text")           # the file itself is untouched until you save
+    os::remove_tree(d)
+})
+
+define_test!(save_as_then_reopen, {
+    let d = tmpdir()
+    let t = start()
+    let q = t[0]
+    run(t, |r| { r.type_text("# Title"); r.key("s", ctrl: true) })
+    assert_eq!(q.overlay.kind, "save_as")
+    q.overlay.field.set(f"{d}/out/story.md")
+    run(t, |r| r.key("Enter"))
+    assert_eq!(read_file(f"{d}/out/story.md"), "# Title")
+    assert_eq!(q.doc().name, "story.md")
+    assert_eq!(q.recent[0], f"{d}/out/story.md")
+    os::remove_tree(d)
+})
+
+define_test!(find_replace_and_line_tools, {
+    let t = start()
+    let q = t[0]
+    run(t, |r| { r.type_text("pear"); r.key("Enter"); r.type_text("apple"); r.key("Enter"); r.type_text("pear") })
+    run(t, |r| { r.key("a", ctrl: true); r.key("F9") })
+    assert_eq!(q.doc().lines, ["apple", "pear", "pear"])
+    run(t, |r| { r.key("h", ctrl: true); r.type_text("pear"); r.key("Tab"); r.type_text("fig"); r.key("Enter", ctrl: true); r.key("Escape") })
+    assert_eq!(q.doc().text(), "apple\nfig\nfig")
+    run(t, |r| r.key("z", ctrl: true))
+    assert_eq!(q.doc().text(), "apple\npear\npear")
+})
+
+define_test!(clicks_place_the_caret_and_double_click_selects, {
+    let t = start()
+    let q = t[0]
+    run(t, |r| r.type_text("hello brave world"))
+    let px = q.page_box[0]
+    let y = q.view_box[1] + q.top_pad() + q.lh / 2
+    let cw = q.metrics().w("a")
+    run(t, |r| { r.mouse("mousedown", px + cw * 6.3, y); r.mouse("mouseup", px + cw * 6.3, y) })
+    assert_eq!(q.doc().cur, [0, 6])
+    run(t, |r| { r.mouse("mousedown", px + cw * 7, y, 2); r.mouse("mouseup", px + cw * 7, y) })
+    assert_eq!(q.doc().sel_text(), "brave")
+})
+
+define_test!(modes_themes_and_palette, {
+    let t = start()
+    let q = t[0]
+    run(t, |r| { r.key("F11"); r.key("t", ctrl: true); r.key("t", ctrl: true) })
+    assert (q.focus_mode)
+    assert_eq!(q.theme_name, "sepia")
+    run(t, |r| r.key("Escape"))
+    assert (not q.focus_mode)
+    run(t, |r| { r.key("p", ctrl: true, shift: true); r.type_text("typewriter"); r.key("Enter") })
+    assert (q.typewriter)
+    run(t, |r| { r.key("p", ctrl: true, shift: true); r.type_text("word goal"); r.key("Enter"); r.type_text("500"); r.key("Enter") })
+    assert_eq!(q.goal, 500)
+})

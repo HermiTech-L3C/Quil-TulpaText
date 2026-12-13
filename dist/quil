@@ -1,0 +1,5 @@
+#!/bin/sh
+# Launcher for an installed Quil: the folder holds main.rav and tulpa_modules/ (tulpa-ui and
+# tulpa-ui-desktop with its native helper). Override with QUIL_HOME / TULPA.
+HOME_DIR="${QUIL_HOME:-/usr/lib/quil}"
+exec "${TULPA:-tulpa}" "$HOME_DIR/main.rav" "$@"
