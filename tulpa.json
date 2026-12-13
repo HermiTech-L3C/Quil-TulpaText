@@ -1,0 +1,16 @@
+{
+  "name": "quil",
+  "version": "0.1.0",
+  "kind": "tool",
+  "description": "Quil: a text editor for writing, built in Tulpa on tulpa-ui. Soft-wrapped pages, five themes, focus mode, typewriter scrolling, smart typography, a Markdown look with an outline, word goals, and a session that keeps every draft until you save it.",
+  "license": "Apache-2.0",
+  "entry": "main.rav",
+  "tulpa": ">=3.7",
+  "platforms": ["desktop"],
+  "capabilities": ["fs", "proc"],
+  "keywords": ["editor", "text", "writing", "markdown", "notes", "ui", "desktop"],
+  "category": "tools",
+  "authors": ["LoQiseaking69"],
+  "repository": "https://github.com/HermiTech-L3C/Quil-TulpaText",
+  "dependencies": {"tulpa-ui": "^0.2", "tulpa-ui-desktop": "^0.2"}
+}

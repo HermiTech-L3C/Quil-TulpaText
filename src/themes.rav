@@ -1,0 +1,36 @@
+# Quil's themes. Each names the page, the bars, text, accents and the Markdown colours.
+
+const THEMES = {
+    "night": {"name": "Night", "bg": "#101319", "bar": "#0b0d12", "panel": "#0d1015", "border": "#1c2230",
+              "text": "#d9dfe8", "dim": "#6e7889", "faint": "#2b3342", "accent": "#8ab4f8", "caret": "#8ab4f8",
+              "sel": "#2a3f60", "sel_dim": "#202b3b", "match": "#4b4220", "match_cur": "#8c6e14", "line": "#141821",
+              "heading": "#f0c674", "strong": "#ffffff", "em": "#c5a3ff", "code": "#a6da95", "code_bg": "#171c25",
+              "quote": "#8a94a6", "link": "#7dcfff", "bullet": "#8ab4f8", "rule": "#3a4456",
+              "overlay": "#151a23", "overlay_sel": "#22324c", "error": "#ff7a7a", "ok": "#8bd5a0", "goal": "#8bd5a0"},
+    "paper": {"name": "Paper", "bg": "#f6f3ec", "bar": "#ece7dc", "panel": "#efeae0", "border": "#ddd5c4",
+              "text": "#2c2a26", "dim": "#8b8478", "faint": "#cfc6b4", "accent": "#b4532f", "caret": "#b4532f",
+              "sel": "#e3d6bd", "sel_dim": "#ebe3d3", "match": "#f3df9a", "match_cur": "#e9c34f", "line": "#f0ece2",
+              "heading": "#7a3417", "strong": "#000000", "em": "#6b4aa0", "code": "#2f6f3e", "code_bg": "#ece5d6",
+              "quote": "#7b7466", "link": "#1f6aa5", "bullet": "#b4532f", "rule": "#d3c9b5",
+              "overlay": "#fbf9f4", "overlay_sel": "#eadfca", "error": "#c0392b", "ok": "#2f7a46", "goal": "#2f7a46"},
+    "sepia": {"name": "Sepia", "bg": "#f1e4c9", "bar": "#e8d8b8", "panel": "#ecdcbe", "border": "#d6c29b",
+              "text": "#4a3a28", "dim": "#8d7757", "faint": "#cdb68c", "accent": "#9b5a24", "caret": "#9b5a24",
+              "sel": "#dcc394", "sel_dim": "#e5d2ad", "match": "#efd27f", "match_cur": "#e0b33c", "line": "#eddfc2",
+              "heading": "#6e3a12", "strong": "#2b1d0e", "em": "#7a4a8a", "code": "#4f6b2a", "code_bg": "#e7d6b3",
+              "quote": "#86704f", "link": "#2d5f8a", "bullet": "#9b5a24", "rule": "#cdb68c",
+              "overlay": "#f6ebd5", "overlay_sel": "#e4cfa6", "error": "#a83224", "ok": "#4f6b2a", "goal": "#4f6b2a"},
+    "dusk": {"name": "Dusk", "bg": "#1c1a26", "bar": "#16141e", "panel": "#191722", "border": "#2c2839",
+             "text": "#e4ddf5", "dim": "#8a82a3", "faint": "#3a3450", "accent": "#c3a6ff", "caret": "#ffb3c7",
+             "sel": "#3d3560", "sel_dim": "#2e2944", "match": "#4d3d2a", "match_cur": "#8a6431", "line": "#211e2d",
+             "heading": "#ffb3c7", "strong": "#ffffff", "em": "#9fd8ff", "code": "#b5e8a5", "code_bg": "#25222f",
+             "quote": "#9a92b5", "link": "#9fd8ff", "bullet": "#c3a6ff", "rule": "#3a3450",
+             "overlay": "#221f2e", "overlay_sel": "#352f50", "error": "#ff8fa3", "ok": "#a6e3a1", "goal": "#a6e3a1"},
+    "ink": {"name": "Ink (high contrast)", "bg": "#000000", "bar": "#000000", "panel": "#050505", "border": "#4d4d4d",
+            "text": "#ffffff", "dim": "#bdbdbd", "faint": "#5c5c5c", "accent": "#ffd400", "caret": "#ffd400",
+            "sel": "#1d4ed8", "sel_dim": "#1e3a8a", "match": "#665200", "match_cur": "#b38f00", "line": "#111111",
+            "heading": "#ffd400", "strong": "#ffffff", "em": "#7dd3fc", "code": "#86efac", "code_bg": "#141414",
+            "quote": "#d4d4d4", "link": "#7dd3fc", "bullet": "#ffd400", "rule": "#7a7a7a",
+            "overlay": "#0a0a0a", "overlay_sel": "#1d4ed8", "error": "#ff6b6b", "ok": "#86efac", "goal": "#86efac"},
+}
+
+const THEME_ORDER = ["night", "paper", "sepia", "dusk", "ink"]

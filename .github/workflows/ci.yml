@@ -1,0 +1,28 @@
+name: ci
+on: [push, pull_request]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Tulpa toolchain and tulpa-ui (built outside the package folder, so the scan doesn't see them)
+        run: |
+          git clone --depth 1 https://github.com/LoQiseaking69/Tulpa "$RUNNER_TEMP/tulpa"
+          cargo build --release --manifest-path "$RUNNER_TEMP/tulpa/Cargo.toml"
+          echo "$RUNNER_TEMP/tulpa/target/release" >> "$GITHUB_PATH"
+          git clone --depth 1 https://github.com/HermiTech-L3C/tulpa-ui "$RUNNER_TEMP/tulpa-ui"
+          cargo build --release --manifest-path "$RUNNER_TEMP/tulpa-ui/desktop/host/Cargo.toml"
+      - name: Test
+        run: |
+          mkdir -p tulpa_modules
+          cp -r "$RUNNER_TEMP/tulpa-ui/ui" tulpa_modules/tulpa-ui
+          cp -r "$RUNNER_TEMP/tulpa-ui/desktop" tulpa_modules/tulpa-ui-desktop
+          rm -rf tulpa_modules/tulpa-ui-desktop/host/target
+          tulpa test tests/*_test.rav
+          tulpa run tulpa_modules/tulpa-ui/tools/check.rav src/*.rav
+          tulpa pkg scan .
+          TULPA_UI_HOST="$RUNNER_TEMP/tulpa-ui/desktop/host/target/release/tulpa-ui-host" tulpa tools/snapshot.rav /tmp/quil.png README.md
+      - uses: actions/upload-artifact@v4
+        with: { name: quil-snapshot, path: /tmp/quil.png }

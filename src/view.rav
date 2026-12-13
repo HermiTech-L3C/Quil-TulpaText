@@ -1,0 +1,404 @@
+# Quil's window, built from tulpa-ui components: tabs and buttons, the find bar, the outline and
+# the page (Canvases), and the status bar with the word count and goal.
+
+from "tulpa-ui" import Column, Row, Box, Text, Button, Canvas, Spacer, Style, rect_op, text_op
+from "buffer" import is_word
+from "wrap" import md_spans, bold_ranges, outline
+from "quil" import basename, pretty_path, VERSION
+
+const KIND_BOLD = ["heading", "strong"]
+
+# A button in the theme's colours (tulpa-ui's Button keeps its own label colour).
+fn _btn(t, label, on_click, active = false, key = nil) {
+    Box([Text(label, style: Style(font_size: 12, color: if active { t.accent } else { t.text }))], on_click: on_click, key: key,
+        style: Style(padding: [3, 10], border_radius: 6, border_width: 1, justify: "center", align: "center",
+                     border_color: if active { t.accent } else { t.border },
+                     background: if active { t.overlay_sel } else { t.panel }))
+}
+
+fn view(q) {
+    q.metrics()
+    let t = q.theme()
+    Column([
+        if q.focus_mode { nil } else { top_bar(q, t) },
+        if q.find_open { find_bar(q, t) } else { nil },
+        Row([
+            if q.show_outline and not q.focus_mode {
+                Canvas(|b| draw_outline(q, t, b), key: "outline", style: Style(width: 230),
+                       on_mouse: |e| q.outline_mouse(e, outline(q.doc().lines)))
+            } else { nil },
+            if q.show_outline and not q.focus_mode { Box([], style: Style(width: 1, background: t.border)) } else { nil },
+            Canvas(|b| draw_page(q, t, b), key: "page", style: Style(grow: 1),
+                   on_mouse: |e| q.text_mouse(e), on_scroll: |e| q.text_scroll(e)),
+        ], style: Style(grow: 1, align: "stretch")),
+        if q.focus_mode { nil } else { status_bar(q, t) },
+    ], style: Style(background: t.bg, color: t.text))
+}
+
+fn top_bar(q, t) {
+    let tabs = []
+    for i, b in enumerate(q.docs) {
+        let active = i == q.active
+        let idx = i
+        tabs.push(Box([
+            Text(b.name, style: Style(font_size: 13, color: if active { t.text } else { t.dim },
+                                      font_weight: if active { "bold" } else { "normal" })),
+            Text(if b.dirty() { "•" } else { "×" }, key: f"close-{i}", on_click: |e| q.close_doc(idx),
+                 style: Style(font_size: 14, color: if b.dirty() { t.accent } else { t.faint })),
+        ], key: f"tab-{i}", on_click: |e| { q.active = idx; q.focus = "text"; q.update_title() },
+           style: Style(direction: "row", align: "center", gap: 8, padding: [0, 14], height: 36,
+                        background: if active { t.bg } else { t.bar })))
+    }
+    Row([
+        Box([Text("Quil", style: Style(font_size: 14, font_weight: "bold", color: t.accent))], style: Style(padding: [0, 16], justify: "center")),
+        Row(tabs, style: Style(gap: 1, align: "stretch", shrink: 1)),
+        Spacer(),
+        Row([
+            _btn(t, "Open", |e| q.open_dialog()),
+            _btn(t, "Save", |e| q.save()),
+            _btn(t, "Outline", |e| { q.show_outline = not q.show_outline }, q.show_outline),
+            _btn(t, "Focus", |e| { q.focus_mode = true; q.say("Focus mode · Esc leaves it") }),
+            _btn(t, t.name, |e| q.cycle_theme(), false, "theme"),
+            _btn(t, "⌘", |e| q.palette()),
+        ], style: Style(gap: 6, padding: [0, 10])),
+    ], style: Style(height: 36, background: t.bar, align: "stretch"))
+}
+
+fn find_bar(q, t) {
+    let n = count(q)
+    let label = if q.find_q.text == "" { "" } else { if n == 0 { "not found" } else { f"{n} found" } }
+    let field = |f, which, w| Canvas(|bx| field_ops(q, t, f, bx, q.focus == which), key: f"field-{which}",
+                                     style: Style(width: w, height: 28),
+                                     on_mouse: |e| { if e.type == "mousedown" { q.focus = which; f.cur = f.col_at(e.x - e.box[0] - 8, small_cw(q)); f.anchor = nil } })
+    Column([
+        Row([
+            field(q.find_q, "find", 300),
+            _btn(t, "Aa", |e| { q.find_case = not q.find_case }, q.find_case),
+            _btn(t, "↑", |e| q.find_next(true)),
+            _btn(t, "↓", |e| q.find_next()),
+            Text(label, style: Style(font_size: 12, color: if n == 0 and q.find_q.text != "" { t.error } else { t.dim })),
+            Spacer(),
+            _btn(t, if q.replace_open { "Hide replace" } else { "Replace…" }, |e| { q.replace_open = not q.replace_open; if q.replace_open { q.focus = "replace" } }),
+            _btn(t, "✕", |e| q.close_find()),
+        ], style: Style(gap: 8, padding: [6, 12])),
+        if q.replace_open {
+            Row([
+                field(q.find_r, "replace", 300),
+                _btn(t, "Replace", |e| q.replace_one()),
+                _btn(t, "Replace all", |e| q.replace_all()),
+            ], style: Style(gap: 8, padding: [0, 12, 6, 12]))
+        } else { nil },
+    ], style: Style(background: t.panel))
+}
+
+fn count(q) {
+    let b = q.doc()
+    if q.find_q.text == "" { return 0 }
+    b.count_matches(q.find_q.text, q.find_case)
+}
+
+fn status_bar(q, t) {
+    let b = q.doc()
+    let s = q.stats()
+    let sel = ""
+    if b.has_sel() {
+        let words = 0
+        let inw = false
+        for c in b.sel_text().chars() { let w = is_word(c) or c == "'"; if w and not inw { words += 1 }; inw = w }
+        sel = f"{words} words selected"
+    }
+    let left = if q.message != "" { q.message } else { if b.path != nil { pretty_path(b.path) } else { "Draft · kept between sessions until you save it" } }
+    let lcolor = if q.message != "" and q.message_kind == "error" { t.error } else { if q.message != "" { t.text } else { t.dim } }
+    let goal = nil
+    if q.goal > 0 {
+        let pct = min(100, s.words * 100 / q.goal)
+        goal = Row([
+            Box([Box([], style: Style(width: f"{pct}%", height: 6, border_radius: 3, background: if pct >= 100 { t.goal } else { t.accent }))],
+                style: Style(width: 90, height: 6, border_radius: 3, background: t.faint, direction: "row")),
+            Text(if pct >= 100 { f"goal reached · {q.goal}" } else { f"{pct}% of {q.goal}" }, style: Style(font_size: 12, color: if pct >= 100 { t.goal } else { t.dim })),
+        ], style: Style(gap: 8))
+    }
+    let flags = []
+    if q.typewriter { flags.push("typewriter") }
+    if q.smart { flags.push("smart quotes") }
+    if q.mono { flags.push("mono") }
+    Row([
+        Text(left, style: Style(font_size: 12, color: lcolor, shrink: 1)),
+        Spacer(),
+        Text(sel, style: Style(font_size: 12, color: t.dim)),
+        goal,
+        Text(f"{s.words} words", style: Style(font_size: 12, color: t.text, font_weight: "bold")),
+        Text(f"{s.chars} characters", style: Style(font_size: 12, color: t.dim)),
+        Text(f"{s.minutes} min read", style: Style(font_size: 12, color: t.dim)),
+        Text(flags.join(" · "), style: Style(font_size: 12, color: t.dim)),
+        Text(if b.lang == "markdown" { "Markdown" } else { "Plain text" }, style: Style(font_size: 12, color: t.accent)),
+    ], style: Style(height: 26, gap: 16, padding: [0, 14], background: t.bar))
+}
+
+# ---- the page ----
+
+# [start, end, kind] pieces covering [a, e) of a line, from its Markdown spans.
+fn pieces(spans, a, e) {
+    let cuts = [a, e]
+    for s in spans {
+        if s[0] > a and s[0] < e { cuts.push(s[0]) }
+        if s[1] > a and s[1] < e { cuts.push(s[1]) }
+    }
+    cuts = cuts.sorted()
+    let out = []
+    for i in 0..len(cuts) - 1 {
+        let x0 = cuts[i]
+        let x1 = cuts[i + 1]
+        if x1 <= x0 { continue }
+        let kind = nil
+        for s in spans { if x0 >= s[0] and x0 < s[1] { kind = s[2] } }
+        out.push([x0, x1, kind])
+    }
+    out
+}
+
+fn draw_page(q, t, box) {
+    q.view_box = [box.x, box.y, box.w, box.h]
+    let m = q.metrics()
+    let col = q.column(box.x, box.w)
+    let cx = col[0]
+    let cw = col[1]
+    q.page_box = [cx, box.y, cw]
+    let lh = q.lh
+    let fs = float(q.font_size)
+    let fam = q.family()
+    let b = q.doc()
+    let lay = q.layout(b, cw)
+    let ops = [rect_op(box.x, box.y, box.w, box.h, fill: t.bg)]
+    let first = floor(b.scroll_top)
+    let y0 = box.y + q.top_pad() - (b.scroll_top - first) * lh
+    let rows_vis = ceil(box.h / lh) + 2
+    let has = b.has_sel()
+    let sel = b.sel()
+    let fq = if q.find_open { q.find_q.text } else { "" }
+    let cur_row = q.row_of(b, b.cur)[0]
+    let lk = q.line_of_row(b, first)
+    let l = lk[0]
+    let k = lk[1]
+    let r = first
+    let bg = []
+    let fg = []
+    let spans_cache = {}
+    while r < first + rows_vis and r < lay.rows and l < b.line_count() {
+        let y = y0 + (r - first) * lh
+        let line = b.lines[l]
+        let br = q.breaks(b, l, cw)
+        let a = br[k]
+        let e = br[k + 1]
+        let spans = spans_cache.get(str(l))
+        if spans == nil { spans = q.spans(b, l); spans_cache[str(l)] = spans }
+        let bold = bold_ranges(spans)
+        let dim = q.focus_mode and l != b.cur[0]
+        let alpha = if dim { 0.28 } else { 1.0 }
+        # selection
+        if has and l >= sel[0][0] and l <= sel[1][0] {
+            let sa = if l == sel[0][0] { max(a, sel[0][1]) } else { a }
+            let se = if l == sel[1][0] { min(e, sel[1][1]) } else { e }
+            let tail = l < sel[1][0] and k + 2 == len(br)
+            if se > sa or (tail and sa <= e) {
+                let xa = cx + m.width(line, a, sa, bold)
+                let w = m.width(line, sa, se, bold) + (if tail { fs * 0.4 } else { 0.0 })
+                bg.push(rect_op(xa, y + 2, w, lh - 4, fill: if q.focus == "text" { t.sel } else { t.sel_dim }, radius: 3))
+            }
+        }
+        # find matches
+        if fq != "" {
+            for mm in b.matches_in_line(l, fq, q.find_case) {
+                if mm[1] <= a or mm[0] >= e { continue }
+                let ma = max(a, mm[0])
+                let me = min(e, mm[1])
+                let current = has and sel[0][0] == l and sel[0][1] == mm[0]
+                bg.push(rect_op(cx + m.width(line, a, ma, bold), y + 3, m.width(line, ma, me, bold), lh - 6,
+                                fill: if current { t.match_cur } else { t.match }, radius: 3))
+            }
+        }
+        # text, piece by piece
+        let x = cx
+        for p in pieces(spans, a, e) {
+            let kind = p[2]
+            let isb = kind in KIND_BOLD
+            let w = m.width(line, p[0], p[1], bold)
+            let color = if kind == nil { t.text } else { t.get(kind, t.text) }
+            if kind == "rule" {
+                let rule = rect_op(cx, y + lh / 2, cw, 1, fill: t.rule)
+                rule["opacity"] = alpha
+                bg.push(rule)
+                x += w
+                continue
+            }
+            if kind == "code" {
+                let cb = rect_op(x - 2, y + 4, w + 4, lh - 8, fill: t.code_bg, radius: 4)
+                cb["opacity"] = alpha
+                bg.push(cb)
+            }
+            # tabs: skip their width, draw the text around them
+            let s0 = p[0]
+            let i = p[0]
+            let px = x
+            while i <= p[1] {
+                if i == p[1] or line[i] == "\t" {
+                    if i > s0 {
+                        let txt = line[s0..i]
+                        if txt.strip() != "" {
+                            fg.push({"op": "text", "x": px, "y": y, "w": m.width(line, s0, i, bold) + fs, "h": lh, "text": txt,
+                                     "size": fs, "family": fam, "color": color, "weight": if isb { "bold" } else { "normal" },
+                                     "opacity": alpha})
+                        }
+                        px += m.width(line, s0, i, bold)
+                    }
+                    if i < p[1] { px += m.w("\t") }
+                    s0 = i + 1
+                }
+                i += 1
+            }
+            x += w
+        }
+        # caret
+        if r == cur_row and (q.focus == "text" or q.focus == "overlay") and (q.caret_on or q.focus != "text") {
+            let cxp = cx + m.width(line, a, min(b.cur[1], e), bold)
+            fg.push(rect_op(cxp - 1, y + 3, 2, lh - 6, fill: if q.focus == "text" { t.caret } else { t.dim }))
+        }
+        r += 1
+        k += 1
+        if k + 1 >= len(br) { l += 1; k = 0 }
+    }
+    ops.extend(bg)
+    ops.extend(fg)
+    # scrollbar
+    let total = lay.rows + q.visible_rows() - 1
+    if total > q.visible_rows() and not q.focus_mode {
+        let th = max(30.0, box.h * q.visible_rows() / total)
+        let ty = box.y + (box.h - th) * b.scroll_top / max(1.0, float(lay.rows - 1))
+        ops.push(rect_op(box.x + box.w - 9, ty, 5, th, fill: t.faint, radius: 3))
+    }
+    if q.focus_mode {
+        let s = q.stats()
+        let txt = if q.goal > 0 { f"{s.words} / {q.goal} words" } else { f"{s.words} words" }
+        ops.push(text_op(box.x + box.w - 220, box.y + box.h - 34, 200, 24, txt, color: t.faint, size: 13, align: "right"))
+    }
+    if len(q.docs) == 1 and b.path == nil and b.line_count() == 1 and b.lines[0] == "" and q.overlay == nil {
+        ops.extend(welcome(q, t, cx, box))
+    }
+    if q.overlay != nil { ops.extend(draw_overlay(q, t, box)) }
+    ops
+}
+
+fn welcome(q, t, cx, box) {
+    let y = box.y + box.h * 0.24
+    let rows = [
+        ["Start writing.", "", 30, t.text, "bold"],
+        [f"Quil {VERSION} · a text editor written in Tulpa", "", 14, t.dim, nil],
+        ["", "", 12, t.dim, nil],
+        ["Everything you type is kept, even unsaved, until you save it.", "", 14, t.dim, nil],
+        ["", "", 12, t.dim, nil],
+        ["Commands", "Ctrl+Shift+P", 14, t.text, nil],
+        ["Open · Recent", "Ctrl+O · Ctrl+R", 14, t.text, nil],
+        ["Focus mode", "F11", 14, t.text, nil],
+        ["Typewriter scrolling", "Ctrl+Shift+T", 14, t.text, nil],
+        ["Next theme", "Ctrl+T", 14, t.text, nil],
+        ["Outline", "Ctrl+B", 14, t.text, nil],
+    ]
+    let out = []
+    for r in rows {
+        let h = if r[2] > 20 { 46 } else { 26 }
+        out.push(text_op(cx, y, 420, h, r[0], color: r[3], size: r[2], weight: r[4]))
+        if r[1] != "" { out.push(text_op(cx + 240, y, 220, h, r[1], color: t.accent, size: 13, family: "mono")) }
+        y += h
+    }
+    out
+}
+
+fn small_cw(q) {
+    let k = "small_cw"
+    if q.get_c(k) == nil {
+        let w = if q.app != nil and q.app.backend != nil { float(q.app.backend.measure("MMMMMMMMMM", 13, "normal", "mono")[0]) / 10.0 } else { 7.8 }
+        q.set_c(k, w)
+    }
+    q.get_c(k)
+}
+
+fn field_ops(q, t, f, box, focused) {
+    let cw = small_cw(q)
+    let pad = 8
+    let off = max(0.0, (f.cur + 2) * cw - (box.w - pad * 2))
+    let ops = [rect_op(box.x, box.y, box.w, box.h, fill: t.bg, radius: 6, border_width: 1,
+                       border_color: if focused { t.accent } else { t.border })]
+    let x0 = box.x + pad - off
+    if f.has_sel() {
+        let s = f.sel()
+        ops.push(rect_op(x0 + s[0] * cw, box.y + 5, (s[1] - s[0]) * cw, box.h - 10, fill: t.sel))
+    }
+    if f.text == "" {
+        ops.push(text_op(box.x + pad, box.y, box.w - pad, box.h, f.placeholder, color: t.faint, size: 13, family: "mono"))
+    } else {
+        ops.push(text_op(x0, box.y, len(f.text) * cw + cw, box.h, f.text, color: t.text, size: 13, family: "mono"))
+    }
+    if focused and q.caret_on { ops.push(rect_op(x0 + f.cur * cw - 1, box.y + 6, 2, box.h - 12, fill: t.caret)) }
+    ops
+}
+
+fn draw_overlay(q, t, box) {
+    let o = q.overlay
+    let w = min(620.0, box.w - 40)
+    let x = box.x + (box.w - w) / 2
+    let y = box.y + 16
+    let row_h = 30.0
+    let max_rows = clamp(floor((box.h - 130) / row_h), 3, 11)
+    let n = len(o.items)
+    let rows = min(n, max_rows)
+    let first = clamp(o.sel - max_rows + 1, 0, max(0, n - max_rows))
+    let has_field = o.kind != "confirm"
+    let head = 30.0 + (if has_field { 42.0 } else { 0.0 })
+    let empty = n == 0 and has_field and o.kind != "goto" and o.kind != "goal"
+    let h = head + rows * row_h + 10 + (if empty { row_h } else { 0.0 })
+    o["geom"] = {"x": x, "y": y, "w": w, "h": h, "list_y": y + head, "row_h": row_h, "first": first}
+    let ops = [
+        rect_op(x - 4, y - 1, w + 8, h + 8, fill: "#0000004d", radius: 12),
+        rect_op(x, y, w, h, fill: t.overlay, radius: 10, border_width: 1, border_color: t.border),
+        text_op(x + 16, y + 5, w - 32, 22, o.title, color: if o.kind == "confirm" { t.accent } else { t.dim }, size: 12),
+    ]
+    if has_field { ops.extend(field_ops(q, t, o.field, {"x": x + 12, "y": y + 30, "w": w - 24, "h": 32}, true)) }
+    if empty {
+        ops.push(text_op(x + 18, y + head, w - 36, row_h, if o.kind == "open" { "Type a path · Enter opens it (a new name makes a new file)" } else { "Nothing matches" },
+                         color: t.faint, size: 13))
+    }
+    for k in 0..rows {
+        let i = first + k
+        let it = o.items[i]
+        let ry = y + head + k * row_h
+        if i == o.sel { ops.push(rect_op(x + 6, ry, w - 12, row_h, fill: t.overlay_sel, radius: 6)) }
+        ops.push(text_op(x + 18, ry, w * 0.6, row_h, it.label, color: t.text, size: 14))
+        let keys = it.get("keys", "")
+        let detail = it.get("detail", "")
+        if keys != "" { ops.push(text_op(x + w - 220, ry, 200, row_h, keys, color: t.accent, size: 12, family: "mono", align: "right")) }
+        elif detail != "" { ops.push(text_op(x + w * 0.5, ry, w * 0.5 - 18, row_h, detail, color: t.dim, size: 12, align: "right")) }
+    }
+    ops
+}
+
+fn draw_outline(q, t, box) {
+    let items = outline(q.doc().lines)
+    let ops = [rect_op(box.x, box.y, box.w, box.h, fill: t.panel),
+               text_op(box.x + 16, box.y + 10, box.w - 32, 22, "OUTLINE", color: t.dim, size: 11, weight: "bold")]
+    if len(items) == 0 {
+        ops.push(text_op(box.x + 16, box.y + 40, box.w - 32, 22, "Headings (# Title) show here", color: t.faint, size: 12))
+        return ops
+    }
+    let cur = q.doc().cur[0]
+    let here = -1
+    for i, h in enumerate(items) { if h.line <= cur { here = i } }
+    for i, h in enumerate(items) {
+        let y = box.y + 40 + i * 26
+        if y > box.y + box.h { break }
+        if i == here { ops.push(rect_op(box.x + 6, y, box.w - 12, 26, fill: t.overlay_sel, radius: 5)) }
+        ops.push(text_op(box.x + 14 + (h.level - 1) * 12, y, box.w - 28 - (h.level - 1) * 12, 26, h.title,
+                         color: if h.level == 1 { t.heading } else { t.text }, size: if h.level == 1 { 13 } else { 12 },
+                         weight: if h.level == 1 { "bold" } else { nil }))
+    }
+    ops
+}

@@ -1,0 +1,31 @@
+# Renders Quil off-screen to a PNG, optionally after scripted input (docs, CI, checks).
+#   TULPA_UI_HOST=... SNAP_SCRIPT="key:t:ctrl;type:Hello" tulpa tools/snapshot.rav OUT.png [FILE...]
+import "tulpa-ui-desktop" as desktop
+from "../src/app" import make_quil
+
+let out = ARGS[0]
+let made = make_quil(ARGS[1..len(ARGS)], 1200, 780, false)
+let q = made[0]
+let app = made[1]
+let snap = desktop.Snapshot(width: 1200, height: 780, background: q.theme().bg)
+app.backend = snap
+snap.open("t", 1200, 780)
+app.render()
+let script = proc::env("SNAP_SCRIPT", "")
+if script != "" {
+    for step in script.split(";") {
+        let p = step.split(":")
+        match p[0] {
+            "key" => { snap.key(p[1], nil, ctrl: "ctrl" in p, shift: "shift" in p, alt: "alt" in p) },
+            "type" => { snap.type_text(p[1..len(p)].join(":")) },
+            "click" => { snap.mouse("mousedown", float(p[1]), float(p[2])); snap.mouse("mouseup", float(p[1]), float(p[2])) },
+            _ => {},
+        }
+        app.step()
+    }
+}
+q.caret_on = true
+app.render()
+snap.save_png(out)
+snap.close()
+print(f"wrote {out}")

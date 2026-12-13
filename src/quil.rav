@@ -1,0 +1,1144 @@
+# Quil's state and behaviour: documents (tabs), wrapped layout, keys and mouse, find and replace,
+# overlays (command palette, open, save as, go to line, word goal, confirmations), writing
+# modes (focus, typewriter, smart typography), themes, and the session that brings every
+# document back, unsaved drafts included, the next time Quil starts.
+
+from "buffer" import Buffer, pos_lt, pos_eq, is_word, indent_of
+from "field" import Field
+from "wrap" import Metrics, wrap_line, md_spans, bold_ranges, word_count, outline
+from "themes" import THEMES, THEME_ORDER
+
+const VERSION = "0.1.0"
+const PAGE_WIDTHS = {"narrow": 30, "normal": 38, "wide": 50, "full": 0}     # in ems (font size)
+const PAGE_ORDER = ["narrow", "normal", "wide", "full"]
+const MAX_OPEN_BYTES = 4000000
+const SAVE_SESSION_MS = 1500
+
+fn basename(p) { if p == nil { "" } else { p.split("/")[-1] } }
+fn dirname(p) {
+    if p == nil { return proc::cwd() }
+    let i = len(p) - 1
+    while i > 0 and p[i] != "/" { i -= 1 }
+    if i <= 0 { "/" } else { p[0..i] }
+}
+fn join_path(d, name) { if d.ends_with("/") { d + name } else { d + "/" + name } }
+fn home_dir() { proc::env("HOME", "/") }
+fn pretty_path(p) {
+    let h = home_dir()
+    if p != nil and h != "/" and p.starts_with(h) { "~" + p[len(h)..len(p)] } else { p or "" }
+}
+fn expand_home(p) { if p.starts_with("~") { home_dir() + p[1..len(p)] } else { p } }
+fn abs_path(p) {
+    let q = expand_home(p.strip())
+    if not q.starts_with("/") { q = join_path(proc::cwd(), q) }
+    let out = []
+    for part in q.split("/") {
+        if part == "" or part == "." { continue }
+        if part == ".." { if len(out) > 0 { out.pop() }; continue }
+        out.push(part)
+    }
+    "/" + out.join("/")
+}
+fn is_markdown(p) {
+    if p == nil { return true }
+    let low = p.lower()
+    low.ends_with(".md") or low.ends_with(".markdown") or low.ends_with(".mdown")
+}
+fn state_dir() {
+    let x = proc::env("QUIL_STATE_DIR", "")
+    if x != "" { return x }
+    let s = proc::env("XDG_STATE_HOME", "")
+    join_path(if s != "" { s } else { join_path(home_dir(), ".local/state") }, "quil")
+}
+fn mkdirs(d) {
+    if os::is_dir(d) { return }
+    mkdirs(dirname(d))
+    try { os::mkdir(d) } catch e { }
+}
+
+fn fuzzy(q, s) {
+    if q == "" { return 0 }
+    let ql = q.lower()
+    let sl = s.lower()
+    let qi = 0
+    let score = 0
+    let prev = -2
+    let i = 0
+    for c in sl.chars() {
+        if qi < len(ql) and c == ql[qi] {
+            score += if prev == i - 1 { 6 } else { 1 }
+            if i == 0 or " /_-.".contains(sl[i - 1]) { score += 4 }
+            prev = i
+            qi += 1
+        }
+        i += 1
+    }
+    if qi < len(ql) { nil } else { score }
+}
+
+struct Quil {
+    app: any = nil
+    docs: list = []
+    active: int = 0
+    theme_name: str = "night"
+    font_size: int = 17
+    mono: bool = false
+    page: str = "normal"
+    focus_mode: bool = false
+    typewriter: bool = false
+    smart: bool = false
+    show_outline: bool = false
+    goal: int = 0
+    recent: list = []
+    focus: str = "text"              # text | find | replace | overlay
+    overlay: any = nil
+    find_open: bool = false
+    replace_open: bool = false
+    find_q: Field = Field(placeholder: "Find")
+    find_r: Field = Field(placeholder: "Replace with")
+    find_case: bool = false
+    message: str = ""
+    message_kind: str = "info"
+    message_time: int = 0
+    caret_on: bool = true
+    _blink: int = 0
+    dragging: any = nil
+    _drag_e: any = nil
+    goal_x: float? = nil
+    m: any = nil                     # Metrics
+    _metrics_key: str = ""
+    _wrap: dict = {}
+    _layout_key: dict = {}
+    view_box: list = [0, 0, 800, 600]
+    page_box: list = [0, 0, 600]     # text column: x, y, width
+    lh: float = 28.0
+    session_on: bool = true
+    state: str = ""                  # session folder (default: $XDG_STATE_HOME/quil)
+    _session_sig: str = ""
+    _session_time: int = 0
+    quit_confirmed: bool = false
+    _stats_key: str = ""
+    _stats: any = nil
+    _c: dict = {}
+
+    fn get_c(self, k) { self._c.get(k) }
+    fn set_c(self, k, v) { self._c[k] = v }
+
+    fn theme(self) { THEMES.get(self.theme_name, THEMES.night) }
+    fn doc(self) {
+        if len(self.docs) == 0 { self.new_doc() }
+        self.docs[clamp(self.active, 0, len(self.docs) - 1)]
+    }
+
+    fn say(self, msg, kind = "info") { self.message = msg; self.message_kind = kind; self.message_time = millis() }
+
+    fn update_title(self) {
+        if self.app == nil { return }
+        let b = self.doc()
+        self.app.set_title(f"{if b.dirty() { '• ' } else { '' }}{b.name} — Quil")
+    }
+
+    fn clip(self) {
+        let app = self.app
+        {"get": || if app != nil { app.clipboard() } else { "" }, "set": |t| { if app != nil { app.set_clipboard(t) } }}
+    }
+
+    # ---- metrics and layout ----
+    fn family(self) { if self.mono { "mono" } else { nil } }
+
+    fn metrics(self) {
+        let key = f"{self.font_size}|{self.mono}"
+        if self.m == nil or self._metrics_key != key {
+            let app = self.app
+            let meas = |t, s, w, f| if app != nil and app.backend != nil { app.backend.measure(t, s, w, f) } else { [len(t) * s * 0.55, s * 1.2] }
+            self.m = Metrics(measure: meas)
+            self.m.reset(self.font_size, self.family())
+            self._metrics_key = key
+            self._wrap = {}
+            self._layout_key = {}
+            self.lh = float(round(self.font_size * 1.7))
+        }
+        self.m
+    }
+
+    # The text column inside the view box: [x, width].
+    fn column(self, box_x, box_w) {
+        let ems = PAGE_WIDTHS.get(self.page, 38)
+        let margin = max(24.0, self.font_size * 1.5)
+        let w = box_w - margin * 2 - 12
+        if ems > 0 { w = min(w, ems * self.font_size * 1.0) }
+        w = max(120.0, w)
+        [box_x + (box_w - w) / 2 - 6, w]
+    }
+
+    fn spans(self, b, l) {
+        if b.lang != "markdown" { return [] }
+        md_spans(b.lines[l])
+    }
+
+    fn breaks(self, b, l, w) {
+        let line = b.lines[l]
+        let md = b.lang == "markdown"
+        let k = f"{w}|{md}|{line}"
+        let hit = self._wrap.get(k)
+        if hit != nil { return hit }
+        let bold = if md { bold_ranges(md_spans(line)) } else { [] }
+        let r = wrap_line(line, w, self.metrics(), bold)
+        if len(self._wrap) > 20000 { self._wrap = {} }
+        self._wrap[k] = r
+        r
+    }
+
+    # Row layout of a document for column width w: {prefix: first row of each line, rows: total}.
+    fn layout(self, b, w) {
+        let key = f"{b.version}|{w}|{b.lang}|{self._metrics_key}|{len(b.lines)}"
+        let st = b.hl
+        if st != nil and st.key == key { return st }
+        let prefix = []
+        let r = 0
+        for l in 0..len(b.lines) {
+            prefix.push(r)
+            r += len(self.breaks(b, l, w)) - 1
+        }
+        b.hl = {"key": key, "prefix": prefix, "rows": r, "w": w}
+        b.hl
+    }
+
+    fn total_rows(self, b) { self.layout(b, self.page_box[2]).rows }
+
+    # Row of a position, and the segment index within its line.
+    fn row_of(self, b, p) {
+        let lay = self.layout(b, self.page_box[2])
+        let br = self.breaks(b, p[0], self.page_box[2])
+        let k = 0
+        while k + 2 < len(br) and p[1] >= br[k + 1] { k += 1 }
+        [lay.prefix[p[0]] + k, k]
+    }
+
+    # Line and segment of a row (binary search over the prefix).
+    fn line_of_row(self, b, r) {
+        let lay = self.layout(b, self.page_box[2])
+        let pre = lay.prefix
+        let lo = 0
+        let hi = len(pre) - 1
+        r = clamp(r, 0, max(0, lay.rows - 1))
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2
+            if pre[mid] <= r { lo = mid } else { hi = mid - 1 }
+        }
+        [lo, r - pre[lo]]
+    }
+
+    fn x_of(self, b, p) {
+        let br = self.breaks(b, p[0], self.page_box[2])
+        let k = self.row_of(b, p)[1]
+        let bold = bold_ranges(self.spans(b, p[0]))
+        self.metrics().width(b.lines[p[0]], br[k], min(p[1], br[k + 1]), bold)
+    }
+
+    # Position at row r and x pixels from the column's left edge.
+    fn pos_at_row(self, b, r, x) {
+        let lk = self.line_of_row(b, r)
+        let l = lk[0]
+        let k = lk[1]
+        let br = self.breaks(b, l, self.page_box[2])
+        let line = b.lines[l]
+        let end = br[k + 1]
+        # a row that ends at a wrap: its last column belongs to the next row
+        if k + 2 < len(br) and end > br[k] { end = end - 1 }
+        let bold = bold_ranges(self.spans(b, l))
+        [l, self.metrics().col_at_x(line, br[k], end, max(0.0, x), bold)]
+    }
+
+    fn pos_at(self, x, y) {
+        let b = self.doc()
+        let r = floor((y - self.view_box[1] - self.top_pad()) / self.lh + b.scroll_top)
+        if r < 0 { return [0, 0] }
+        if r >= self.total_rows(b) { let l = b.line_count() - 1; return [l, len(b.lines[l])] }
+        self.pos_at_row(b, r, x - self.page_box[0])
+    }
+
+    fn top_pad(self) { if self.focus_mode { self.lh * 2 } else { self.lh * 0.8 } }
+    fn visible_rows(self) { max(1, floor((self.view_box[3] - self.top_pad()) / self.lh)) }
+
+    fn ensure_visible(self) {
+        let b = self.doc()
+        let r = self.row_of(b, b.cur)[0]
+        let vis = self.visible_rows()
+        if self.typewriter {
+            b.scroll_top = max(0.0, float(r) - vis * 0.42)
+            return
+        }
+        if r < b.scroll_top { b.scroll_top = float(r) }
+        if r > b.scroll_top + vis - 2 { b.scroll_top = float(r - vis + 2) }
+        b.scroll_top = clamp(b.scroll_top, 0.0, float(max(0, self.total_rows(b) - 1)))
+    }
+
+    fn scroll_by(self, rows) {
+        let b = self.doc()
+        b.scroll_top = clamp(b.scroll_top + rows, 0.0, float(max(0, self.total_rows(b) - 1)))
+    }
+
+    # ---- caret motion on wrapped rows ----
+    fn vertical(self, delta, extend) {
+        let b = self.doc()
+        let rk = self.row_of(b, b.cur)
+        if self.goal_x == nil { self.goal_x = self.x_of(b, b.cur) }
+        let g = self.goal_x
+        let r = rk[0] + delta
+        if r < 0 { b.move_to([0, 0], extend); self.goal_x = nil; return }
+        if r >= self.total_rows(b) { b.doc_end(extend); self.goal_x = nil; return }
+        b.move_to(self.pos_at_row(b, r, g), extend, true)
+        self.goal_x = g
+    }
+    fn row_home(self, extend) {
+        let b = self.doc()
+        let rk = self.row_of(b, b.cur)
+        let br = self.breaks(b, b.cur[0], self.page_box[2])
+        let start = br[rk[1]]
+        if rk[1] == 0 {
+            # first row: smart home (after indentation and list markers)
+            let line = b.lines[b.cur[0]]
+            let ind = len(indent_of(line))
+            let marker = list_marker(line)
+            let soft = if marker != nil { len(marker) } else { ind }
+            b.move_to([b.cur[0], if b.cur[1] == soft { 0 } else { soft }], extend)
+        } else {
+            b.move_to([b.cur[0], start], extend)
+        }
+    }
+    fn row_end(self, extend) {
+        let b = self.doc()
+        let rk = self.row_of(b, b.cur)
+        let br = self.breaks(b, b.cur[0], self.page_box[2])
+        let end = br[rk[1] + 1]
+        if rk[1] + 2 < len(br) { end = max(br[rk[1]], end - 1) }
+        b.move_to([b.cur[0], end], extend)
+    }
+
+    # ---- documents and files ----
+    fn new_doc(self, path = nil) {
+        let b = Buffer(path: path, name: if path != nil { basename(path) } else { self._untitled() })
+        b.lang = if is_markdown(path) { "markdown" } else { "text" }
+        self.docs.push(b)
+        self.active = len(self.docs) - 1
+        b
+    }
+
+    fn _untitled(self) {
+        let n = 1
+        loop {
+            let name = if n == 1 { "Untitled.md" } else { f"Untitled {n}.md" }
+            if not self.docs.any(|b| b.path == nil and b.name == name) { return name }
+            n += 1
+        }
+    }
+
+    fn index_of(self, path) {
+        for i, b in enumerate(self.docs) { if b.path == path { return i } }
+        -1
+    }
+
+    fn open(self, path, line = nil) {
+        let p = abs_path(path)
+        let i = self.index_of(p)
+        if i >= 0 {
+            self.active = i
+        } else {
+            if os::is_dir(p) { self.open_dialog(pretty_path(p) + "/"); return nil }
+            let text = ""
+            let exists = os::is_file(p)
+            if exists {
+                if os::stat(p).size > MAX_OPEN_BYTES { self.say(f"{basename(p)} is too large for Quil", "error"); return nil }
+                try { text = read_file(p) } catch err { self.say(f"Couldn't open {basename(p)}: {err}", "error"); return nil }
+                if text.contains(chr(0)) { self.say(f"{basename(p)} isn't a text file", "error"); return nil }
+            }
+            let reuse = len(self.docs) == 1 and self.docs[0].path == nil and not self.docs[0].dirty() and self.docs[0].text() == ""
+            if reuse { self.docs = [] }
+            let b = self.new_doc(p)
+            b.set_text(text)
+            if not exists { self.say(f"New file {pretty_path(p)}: created when you save") }
+        }
+        self._remember(p)
+        let b = self.doc()
+        if line != nil { b.move_to([clamp(line - 1, 0, b.line_count() - 1), 0]) }
+        self.focus = "text"
+        self.update_title()
+        b
+    }
+
+    fn _remember(self, p) {
+        let r = [p]
+        for x in self.recent { if x != p and len(r) < 15 { r.push(x) } }
+        self.recent = r
+    }
+
+    fn save(self, b = nil) {
+        if b == nil { b = self.doc() }
+        if b.path == nil { self.save_as(); return false }
+        try {
+            mkdirs(dirname(b.path))
+            write_file(b.path, b.text())
+        } catch err {
+            self.say(f"Couldn't save {b.name}: {err}", "error")
+            return false
+        }
+        b.saved_version = b.version
+        b.seal()
+        self._remember(b.path)
+        self.say(f"Saved {pretty_path(b.path)} · {word_count(b.text())} words")
+        self.update_title()
+        true
+    }
+
+    fn save_all(self) {
+        let ok = true
+        for b in self.docs { if b.dirty() and b.path != nil { ok = self.save(b) and ok } }
+        ok
+    }
+
+    fn save_as(self) {
+        let b = self.doc()
+        let start = if b.path != nil { pretty_path(b.path) } else { pretty_path(join_path(home_dir() + "/Documents", b.name)) }
+        if b.path == nil and not os::is_dir(home_dir() + "/Documents") { start = pretty_path(join_path(proc::cwd(), b.name)) }
+        self.open_overlay("save_as", "Save as", start, [])
+    }
+
+    fn close_doc(self, i = nil, force = false) {
+        if i == nil { i = self.active }
+        let b = self.docs[i]
+        if b.dirty() and not force {
+            self.active = i
+            self.confirm(f"{b.name} has unsaved changes", [
+                {"label": "Save", "detail": "Save, then close it", "run": || { if self.save(b) { self.close_doc(self.docs_index(b), true) } }},
+                {"label": "Don't save", "detail": "Close and lose the changes", "run": || self.close_doc(self.docs_index(b), true)},
+                {"label": "Cancel", "detail": "Keep it open", "run": || nil},
+            ])
+            return
+        }
+        self.docs.remove(b)
+        if len(self.docs) == 0 { self.new_doc() }
+        if self.active >= len(self.docs) { self.active = len(self.docs) - 1 } elif i < self.active { self.active -= 1 }
+        self.update_title()
+    }
+
+    fn docs_index(self, b) {
+        for i, x in enumerate(self.docs) { if x == b { return i } }
+        -1
+    }
+
+    fn switch(self, d) {
+        self.active = (self.active + d + len(self.docs)) % len(self.docs)
+        self.goal_x = nil
+        self.update_title()
+    }
+
+    # Called when the window is closed. Untitled drafts and unsaved changes survive in the
+    # session, so quitting never loses work; it only asks when the session can't be written.
+    fn request_quit(self) {
+        if self.quit_confirmed { return true }
+        if self.session_on and self.save_session(true) { return true }
+        let dirty = self.docs.filter(|b| b.dirty())
+        if len(dirty) == 0 { return true }
+        self.confirm(f"Unsaved changes in {dirty.map(|b| b.name).join(', ')}", [
+            {"label": "Save all and quit", "detail": "", "run": || { if self.save_all() and self.docs.all(|b| not b.dirty() or b.path == nil) { self.quit_confirmed = true; self.app.quit() } }},
+            {"label": "Quit without saving", "detail": "The changes are lost", "run": || { self.quit_confirmed = true; self.app.quit() }},
+            {"label": "Cancel", "detail": "Keep writing", "run": || nil},
+        ])
+        false
+    }
+
+    # ---- session: every open document, unsaved drafts, settings, recent files ----
+    fn state_path(self) { if self.state != "" { self.state } else { state_dir() } }
+    fn session_path(self) { join_path(self.state_path(), "session.json") }
+
+    fn session_data(self) {
+        let docs = []
+        for b in self.docs {
+            let d = {"path": b.path, "name": b.name, "cur": b.cur, "scroll": b.scroll_top, "lang": b.lang}
+            if b.dirty() or b.path == nil { d["draft"] = b.text(); d["dirty"] = b.dirty() }
+            docs.push(d)
+        }
+        {"version": 1, "theme": self.theme_name, "font_size": self.font_size, "mono": self.mono, "page": self.page,
+         "typewriter": self.typewriter, "smart": self.smart, "outline": self.show_outline, "goal": self.goal,
+         "recent": self.recent, "docs": docs, "active": self.active}
+    }
+
+    # Writes the session when it changed (or always with force). Returns true when it's on disk.
+    fn save_session(self, force = false) {
+        if not self.session_on { return false }
+        let sig = f"{self.docs.map(|b| str(b.version) + (b.path or b.name)).join('|')}|{self.active}|{self.theme_name}|{self.font_size}|{self.mono}|{self.page}|{self.typewriter}|{self.smart}|{self.show_outline}|{self.goal}|{len(self.recent)}"
+        if not force and sig == self._session_sig { return true }
+        try {
+            mkdirs(self.state_path())
+            let tmp = self.session_path() + ".tmp"
+            write_file(tmp, json::encode(self.session_data()))
+            os::rename(tmp, self.session_path())
+            self._session_sig = sig
+            return true
+        } catch err {
+            return false
+        }
+    }
+
+    # Restores settings and, when no files were given, the documents of the last session.
+    fn load_session(self, docs_too = true) {
+        if not self.session_on or not os::is_file(self.session_path()) { return false }
+        let s = nil
+        try { s = json::decode(read_file(self.session_path())) } catch err { return false }
+        if s == nil or type(s) != "dict" { return false }
+        if THEMES.get(s.get("theme", "")) != nil { self.theme_name = s.theme }
+        self.font_size = clamp(int(s.get("font_size", 17)), 10, 40)
+        self.mono = s.get("mono", false) == true
+        if s.get("page") in PAGE_ORDER { self.page = s.page }
+        self.typewriter = s.get("typewriter", false) == true
+        self.smart = s.get("smart", false) == true
+        self.show_outline = s.get("outline", false) == true
+        self.goal = int(s.get("goal", 0))
+        self.recent = s.get("recent", []).filter(|p| type(p) == "str")
+        if not docs_too { return true }
+        let restored = 0
+        for d in s.get("docs", []) {
+            let path = d.get("path")
+            let b = nil
+            if path != nil and d.get("draft") == nil {
+                if not os::is_file(path) { continue }
+                b = self.new_doc(path)
+                try { b.set_text(read_file(path)) } catch err { self.docs.pop(); continue }
+            } else {
+                b = self.new_doc(path)
+                if path == nil { b.name = d.get("name", b.name) }
+                b.set_text(str(d.get("draft", "")))
+                if d.get("dirty") == true or (path != nil and (not os::is_file(path) or read_file(path) != b.text())) {
+                    b.version = 1         # still unsaved
+                }
+            }
+            if d.get("lang") == "markdown" or d.get("lang") == "text" { b.lang = d.lang }
+            let c = d.get("cur", [0, 0])
+            b.cur = b.clamp_pos(c)
+            b.scroll_top = float(d.get("scroll", 0.0))
+            restored += 1
+        }
+        if restored > 0 { self.active = clamp(int(s.get("active", 0)), 0, len(self.docs) - 1) }
+        self._session_sig = ""
+        restored > 0
+    }
+
+    # ---- overlays ----
+    fn open_overlay(self, kind, title, text, items) {
+        let f = Field()
+        f.set(text)
+        self.overlay = {"kind": kind, "title": title, "field": f, "items": items, "sel": 0}
+        self.focus = "overlay"
+        self.refresh_overlay()
+    }
+    fn close_overlay(self) { self.overlay = nil; self.focus = "text" }
+    fn confirm(self, title, choices) { self.open_overlay("confirm", title, "", choices) }
+    fn palette(self) { self.open_overlay("palette", "Command", "", []) }
+    fn open_dialog(self, start = nil) {
+        let b = self.doc()
+        let d = if start != nil { start } else { pretty_path(if b.path != nil { dirname(b.path) } else { proc::cwd() }) + "/" }
+        self.open_overlay("open", "Open · type a path, or pick a recent file", d, [])
+    }
+    fn recent_dialog(self) { self.open_overlay("recent", "Recent files", "", []) }
+    fn goto_dialog(self) { self.open_overlay("goto", f"Go to line (1–{self.doc().line_count()})", "", []) }
+    fn goal_dialog(self) { self.open_overlay("goal", "Word goal for this document (0 turns it off)", if self.goal > 0 { str(self.goal) } else { "" }, []) }
+    fn outline_dialog(self) { self.open_overlay("outline", "Jump to heading", "", []) }
+
+    fn refresh_overlay(self) {
+        let o = self.overlay
+        if o == nil { return }
+        let q = o.field.text
+        if o.kind == "palette" {
+            let scored = []
+            for c in commands(self) {
+                let s = fuzzy(q, c.label)
+                if s != nil { scored.push([s, c]) }
+            }
+            o["items"] = scored.sorted(|x| -x[0]).map(|x| x[1])
+        } elif o.kind == "recent" {
+            let items = []
+            for p in self.recent {
+                let s = fuzzy(q, p)
+                if s != nil and os::is_file(p) { items.push([s, {"label": basename(p), "detail": pretty_path(dirname(p)), "path": p}]) }
+            }
+            o["items"] = items.sorted(|x| -x[0]).map(|x| x[1])
+        } elif o.kind == "outline" {
+            let items = []
+            for h in outline(self.doc().lines) {
+                let s = fuzzy(q, h.title)
+                if s != nil { items.push({"label": "  " * (h.level - 1) + h.title, "detail": f"line {h.line + 1}", "line": h.line}) }
+            }
+            o["items"] = items
+        } elif o.kind == "open" or o.kind == "save_as" {
+            let full = expand_home(q)
+            let d = if full.ends_with("/") { full } else { dirname(full) + "/" }
+            let partial = if full.ends_with("/") { "" } else { basename(full) }
+            let items = []
+            if o.kind == "open" and q.strip() == "" {
+                for p in self.recent { if os::is_file(p) { items.push([0, {"label": basename(p), "detail": pretty_path(dirname(p)), "path": p, "dir": false}]) } }
+            } elif os::is_dir(d) {
+                let names = []
+                try { names = os::list_dir(d) } catch err { }
+                for nm in names.sorted() {
+                    if nm.starts_with(".") and not partial.starts_with(".") { continue }
+                    let s = fuzzy(partial, nm)
+                    if s == nil { continue }
+                    let p = join_path(d, nm)
+                    let isd = os::is_dir(p)
+                    items.push([s + (if isd { 1 } else { 0 }), {"label": nm + (if isd { "/" } else { "" }), "detail": "", "path": p, "dir": isd}])
+                }
+            }
+            o["items"] = items.sorted(|x| -x[0]).map(|x| x[1])[0..300]
+        } else {
+            o["items"] = o.items
+        }
+        o["sel"] = clamp(o.sel, 0, max(0, len(o.items) - 1))
+    }
+
+    fn overlay_accept(self, index = nil) {
+        let o = self.overlay
+        if o == nil { return }
+        let i = if index != nil { index } else { o.sel }
+        let item = if i < len(o.items) { o.items[i] } else { nil }
+        let q = o.field.text
+        match o.kind {
+            "palette" | "confirm" => { if item != nil { self.close_overlay(); item.run() } },
+            "recent" => { if item != nil { self.close_overlay(); self.open(item.path) } },
+            "outline" => {
+                if item != nil {
+                    self.close_overlay()
+                    let b = self.doc()
+                    b.move_to([item.line, 0])
+                    b.scroll_top = float(max(0, self.row_of(b, b.cur)[0] - 2))
+                }
+            },
+            "goto" => {
+                let n = nil
+                try { n = int(q.strip()) } catch err { }
+                if n == nil { self.say("Type a line number", "error"); return }
+                self.close_overlay()
+                let b = self.doc()
+                b.move_to([clamp(n, 1, b.line_count()) - 1, 0])
+                self.center()
+            },
+            "goal" => {
+                let n = nil
+                try { n = int(q.strip()) } catch err { if q.strip() == "" { n = 0 } }
+                if n == nil or n < 0 { self.say("Type a number of words", "error"); return }
+                self.close_overlay()
+                self.goal = n
+                self.say(if n == 0 { "Word goal off" } else { f"Word goal: {n} words" })
+            },
+            "open" => {
+                let full = expand_home(q)
+                let use_item = item != nil and (index != nil or not os::is_file(full))
+                if use_item {
+                    if item.dir { o.field.set(pretty_path(item.path) + "/"); self.refresh_overlay(); return }
+                    self.close_overlay()
+                    self.open(item.path)
+                    return
+                }
+                if full.strip() == "" or full.ends_with("/") { return }
+                self.close_overlay()
+                self.open(full)
+            },
+            "save_as" => {
+                let full = expand_home(q)
+                if index != nil and item != nil {
+                    if item.dir { o.field.set(pretty_path(item.path) + "/"); self.refresh_overlay(); return }
+                    o.field.set(pretty_path(item.path))
+                    return
+                }
+                if full.strip() == "" or full.ends_with("/") { self.say("Type a file name", "error"); return }
+                let p = abs_path(full)
+                let b = self.doc()
+                let other = self.index_of(p)
+                if other >= 0 and self.docs[other] != b { self.say(f"{basename(p)} is open in another tab", "error"); return }
+                self.close_overlay()
+                b.path = p
+                b.name = basename(p)
+                b.lang = if is_markdown(p) { "markdown" } else { "text" }
+                self.save(b)
+            },
+            _ => {},
+        }
+    }
+
+    fn overlay_complete(self) {
+        let o = self.overlay
+        if o == nil or len(o.items) == 0 { return }
+        let item = o.items[o.sel]
+        if (o.kind == "open" or o.kind == "save_as") and item.get("path") != nil {
+            o.field.set(pretty_path(item.path) + (if item.get("dir") == true { "/" } else { "" }))
+            self.refresh_overlay()
+        }
+    }
+
+    fn center(self) {
+        let b = self.doc()
+        b.scroll_top = max(0.0, float(self.row_of(b, b.cur)[0] - self.visible_rows() / 2))
+    }
+
+    # ---- find ----
+    fn open_find(self, replace = false) {
+        let b = self.doc()
+        if b.has_sel() and b.sel()[0][0] == b.sel()[1][0] { self.find_q.set(b.sel_text()) }
+        self.find_open = true
+        self.replace_open = replace
+        self.focus = "find"
+        self.find_q.select_all()
+    }
+    fn close_find(self) { self.find_open = false; self.replace_open = false; self.focus = "text" }
+    fn find_next(self, back = false, from_start = false) {
+        let b = self.doc()
+        let q = self.find_q.text
+        if q == "" { return false }
+        let from = if back { b.sel()[0] } else { if from_start { b.sel()[0] } else { b.sel()[1] } }
+        let m = b.find(q, from, self.find_case, back)
+        if m == nil { self.say(f"“{q}” isn't in this document", "error"); return false }
+        b.select(m[0], m[1])
+        self.ensure_visible()
+        true
+    }
+    fn replace_one(self) {
+        let b = self.doc()
+        let q = self.find_q.text
+        let s = b.sel_text()
+        if q != "" and b.has_sel() and (if self.find_case { s == q } else { s.lower() == q.lower() }) { b.insert(self.find_r.text, "edit") }
+        self.find_next()
+    }
+    fn replace_all(self) {
+        let n = self.doc().replace_all(self.find_q.text, self.find_r.text, self.find_case)
+        self.say(if n == 0 { "Nothing to replace" } else { f"Replaced {n}" })
+    }
+
+    # ---- clipboard ----
+    fn copy(self, cut = false) {
+        let b = self.doc()
+        if b.has_sel() {
+            self.app.set_clipboard(b.sel_text())
+            if cut { b.insert("", "edit") }
+        } else {
+            self.app.set_clipboard(b.lines[b.cur[0]] + "\n")
+            if cut { b.select_line(b.cur[0]); b.insert("", "edit") }
+        }
+    }
+    fn paste(self) {
+        let t = self.app.clipboard().replace("\r\n", "\n")
+        if t != "" { self.doc().insert(t, "edit"); self.doc().seal() }
+    }
+
+    # ---- typing ----
+    fn type_text(self, t) {
+        let b = self.doc()
+        let line = b.lines[b.cur[0]]
+        let prev = if b.cur[1] > 0 { line[b.cur[1] - 1] } else { "" }
+        if self.smart and len(t) == 1 and not b.has_sel() {
+            let opening = prev == "" or " \t([{“‘—-".contains(prev)
+            if t == "\"" { b.insert(if opening { "“" } else { "”" }); return }
+            if t == "'" { b.insert(if opening { "‘" } else { "’" }); return }
+            if t == "-" and prev == "-" {
+                b.replace([b.cur[0], b.cur[1] - 1], b.cur, "—", "type")
+                b.anchor = nil
+                b._after_edit()
+                return
+            }
+            if t == "." and b.cur[1] >= 2 and line[b.cur[1] - 2..b.cur[1]] == ".." {
+                let at = [b.cur[0], b.cur[1] - 2]
+                b.replace(at, b.cur, "…", "type")
+                b.cur = [at[0], at[1] + 1]
+                b.anchor = nil
+                b._after_edit()
+                return
+            }
+        }
+        b.insert(t, if t == " " { "type-space" } else { "type" })
+    }
+
+    # Enter continues lists ("- ", "* ", "1. ", "[ ] "); on an empty item it ends the list.
+    fn enter(self) {
+        let b = self.doc()
+        let line = b.lines[b.cur[0]]
+        let marker = list_marker(line)
+        if marker != nil and not b.has_sel() and b.cur[1] >= len(marker) {
+            if line.strip() == marker.strip() {
+                b.replace([b.cur[0], 0], [b.cur[0], len(line)], "", "edit")
+                b.cur = [b.cur[0], 0]
+                b.anchor = nil
+                b._after_edit()
+                return
+            }
+            b.insert("\n" + next_marker(marker), "edit")
+            b.seal()
+            return
+        }
+        b.insert("\n" + indent_of(line), "edit")
+        b.seal()
+    }
+
+    # ---- keys ----
+    fn on_key(self, e) {
+        self.caret_on = true
+        self._blink = millis()
+        let combo = combo_of(e)
+        let cmd = shortcut(self, combo)
+        if cmd != nil { cmd.run(); self.after(); return }
+        if self.focus == "overlay" and self.overlay != nil { self.overlay_key(e); return }
+        if self.focus == "find" or self.focus == "replace" { self.find_key(e); return }
+        self.text_key(e)
+        self.after()
+    }
+
+    fn after(self) {
+        if self.focus == "text" { self.ensure_visible() }
+        self.update_title()
+    }
+
+    fn overlay_key(self, e) {
+        let o = self.overlay
+        let n = len(o.items)
+        match e.key {
+            "Escape" => { self.close_overlay(); return },
+            "ArrowDown" => { if n > 0 { o["sel"] = (o.sel + 1) % n }; return },
+            "ArrowUp" => { if n > 0 { o["sel"] = (o.sel - 1 + n) % n }; return },
+            "Enter" => { self.overlay_accept(); return },
+            "Tab" => { self.overlay_complete(); return },
+            _ => {},
+        }
+        if o.kind == "confirm" {
+            if e.text != nil { for i, it in enumerate(o.items) { if it.label.lower().starts_with(e.text.lower()) { self.overlay_accept(i); return } } }
+            return
+        }
+        if o.field.key(e, self.clip()) == true { o["sel"] = 0; self.refresh_overlay() }
+    }
+
+    fn find_key(self, e) {
+        let f = if self.focus == "find" { self.find_q } else { self.find_r }
+        match e.key {
+            "Escape" => { self.close_find(); return },
+            "Tab" => { if self.replace_open { self.focus = if self.focus == "find" { "replace" } else { "find" } }; return },
+            "Enter" => {
+                if self.focus == "replace" { if e.ctrl or e.alt { self.replace_all() } else { self.replace_one() } } else { self.find_next(e.shift) }
+                return
+            },
+            _ => {},
+        }
+        if f.key(e, self.clip()) == true and self.focus == "find" { self.find_next(false, true) }
+    }
+
+    fn text_key(self, e) {
+        let b = self.doc()
+        let sh = e.shift
+        let word = e.ctrl or e.alt
+        let vertical = e.key == "ArrowUp" or e.key == "ArrowDown" or e.key == "PageUp" or e.key == "PageDown"
+        if not vertical { self.goal_x = nil }
+        match e.key {
+            "ArrowLeft" => { b.left(sh, word); return },
+            "ArrowRight" => { b.right(sh, word); return },
+            "ArrowUp" => { if e.alt { b.move_lines(-1) } else { self.vertical(-1, sh) }; return },
+            "ArrowDown" => { if e.alt { b.move_lines(1) } else { self.vertical(1, sh) }; return },
+            "Home" => { if e.ctrl { b.doc_start(sh) } else { self.row_home(sh) }; return },
+            "End" => { if e.ctrl { b.doc_end(sh) } else { self.row_end(sh) }; return },
+            "PageUp" => { let n = self.visible_rows() - 2; self.scroll_by(-n); self.vertical(-n, sh); return },
+            "PageDown" => { let n = self.visible_rows() - 2; self.scroll_by(n); self.vertical(n, sh); return },
+            "Backspace" => { b.backspace(word); return },
+            "Delete" => { b.delete(word); return },
+            "Enter" => { self.enter(); return },
+            "Tab" => { if sh { b.outdent() } else { b.indent("    ") }; return },
+            "Escape" => {
+                if self.focus_mode { self.focus_mode = false; self.say("Focus mode off") }
+                elif self.find_open { self.close_find() }
+                elif b.has_sel() { b.clear_sel() }
+                return
+            },
+            _ => {},
+        }
+        if e.text != nil and not e.ctrl and not e.meta { self.type_text(e.text) }
+    }
+
+    # ---- mouse ----
+    fn text_mouse(self, e) {
+        let b = self.doc()
+        if e.type == "mousedown" {
+            self.caret_on = true
+            self._blink = millis()
+            self.goal_x = nil
+            if self.overlay != nil {
+                let hit = overlay_hit(self, e.x, e.y)
+                if hit == nil { self.close_overlay(); return }
+                if hit >= 0 { self.overlay_accept(hit) }
+                return
+            }
+            self.focus = "text"
+            let vb = e.box
+            if e.x > vb[0] + vb[2] - 12 { self.dragging = {"what": "scrollbar"}; self._scroll_to(e.y); return }
+            let p = self.pos_at(e.x, e.y)
+            if e.clicks == 2 {
+                b.select_word(p)
+                self.dragging = {"what": "words", "from": b.sel()}
+            } elif e.clicks == 3 {
+                # a paragraph is a line
+                b.select_line(p[0])
+                self.dragging = {"what": "lines", "from": p[0]}
+            } else {
+                b.move_to(p, e.shift)
+                b.seal()
+                self.dragging = {"what": "text"}
+            }
+        } elif e.type == "mousemove" {
+            self._drag_e = e
+            self.drag_to(e.x, e.y)
+        } elif e.type == "mouseup" {
+            self.dragging = nil
+            self._drag_e = nil
+        }
+    }
+
+    fn drag_to(self, x, y) {
+        let d = self.dragging
+        if d == nil { return }
+        let b = self.doc()
+        if d.what == "scrollbar" { self._scroll_to(y); return }
+        let vb = self.view_box
+        let p = self.pos_at(x, clamp(y, vb[1], vb[1] + vb[3] - 1))
+        if d.what == "text" { b.move_to(p, true) }
+        elif d.what == "lines" {
+            let a = d.from
+            if p[0] >= a { b.select([a, 0], if p[0] + 1 < b.line_count() { [p[0] + 1, 0] } else { [p[0], len(b.lines[p[0]])] }) }
+            else { b.select(if a + 1 < b.line_count() { [a + 1, 0] } else { [a, len(b.lines[a])] }, [p[0], 0]) }
+        } elif d.what == "words" {
+            let w = b.word_at(p)
+            if pos_lt(p, d.from[0]) { b.select(d.from[1], [p[0], w[0]]) } else { b.select(d.from[0], [p[0], w[1]]) }
+        }
+    }
+
+    fn _scroll_to(self, y) {
+        let b = self.doc()
+        let vb = self.view_box
+        let frac = clamp((y - vb[1]) / max(1.0, vb[3]), 0.0, 1.0)
+        b.scroll_top = clamp(frac * self.total_rows(b) - self.visible_rows() / 2.0, 0.0, float(max(0, self.total_rows(b) - 1)))
+    }
+
+    fn text_scroll(self, e) {
+        if e.get("ctrl") == true { self.zoom(if e.dy < 0 { 1 } else { -1 }); return }
+        self.scroll_by(e.dy / self.lh)
+    }
+
+    fn outline_mouse(self, e, items) {
+        if e.type != "mousedown" { return }
+        let i = floor((e.y - e.box[1] - 40) / 26.0)
+        if i >= 0 and i < len(items) {
+            let b = self.doc()
+            b.move_to([items[i].line, 0])
+            b.scroll_top = float(max(0, self.row_of(b, b.cur)[0] - 2))
+            self.focus = "text"
+        }
+    }
+
+    fn zoom(self, d) {
+        self.font_size = if d == 0 { 17 } else { clamp(self.font_size + d, 10, 40) }
+        self.say(f"Text size {self.font_size}")
+    }
+
+    fn cycle_theme(self) {
+        let i = THEME_ORDER.index(self.theme_name)
+        self.theme_name = THEME_ORDER[(i + 1) % len(THEME_ORDER)]
+        self.say(f"Theme: {self.theme().name}")
+    }
+
+    fn cycle_page(self) {
+        let i = PAGE_ORDER.index(self.page)
+        self.page = PAGE_ORDER[(i + 1) % len(PAGE_ORDER)]
+        self.say(f"Page width: {self.page}")
+    }
+
+    # Words, characters, reading time (cached per version).
+    fn stats(self) {
+        let b = self.doc()
+        let k = f"{self.active}|{b.version}|{b.name}"
+        if self._stats_key == k { return self._stats }
+        let text = b.text()
+        let words = word_count(text)
+        self._stats = {"words": words, "chars": len(text), "minutes": max(1, round(words / 230.0)), "paras": b.lines.filter(|l| l.strip() != "").len()}
+        self._stats_key = k
+        self._stats
+    }
+
+    # ---- tick: caret blink, drag autoscroll, session autosave ----
+    fn tick(self, now) {
+        let changed = false
+        if now - self._blink > 560 { self.caret_on = not self.caret_on; self._blink = now; changed = true }
+        if self.dragging != nil and self._drag_e != nil {
+            let vb = self.view_box
+            let y = self._drag_e.y
+            if y < vb[1] { self.scroll_by(-1); self.drag_to(self._drag_e.x, y); changed = true }
+            if y > vb[1] + vb[3] { self.scroll_by(1); self.drag_to(self._drag_e.x, y); changed = true }
+        }
+        if now - self._session_time > SAVE_SESSION_MS { self._session_time = now; self.save_session() }
+        if self.message != "" and now - self.message_time > 5000 { self.message = ""; changed = true }
+        changed
+    }
+}
+
+# "- ", "  * ", "3. ", "- [ ] " at the start of a line, or nil.
+fn list_marker(line) {
+    let ind = indent_of(line)
+    let t = line[len(ind)..len(line)]
+    for m in ["- [ ] ", "- [x] ", "* [ ] ", "- ", "* ", "+ ", "> "] {
+        if t.starts_with(m) { return ind + m }
+    }
+    let k = 0
+    while k < len(t) and t[k].is_digit() { k += 1 }
+    if k > 0 and k + 1 < len(t) and (t[k] == "." or t[k] == ")") and t[k + 1] == " " { return ind + t[0..k + 2] }
+    nil
+}
+
+fn next_marker(m) {
+    let ind = indent_of(m)
+    let t = m[len(ind)..len(m)]
+    if t.starts_with("- [x] ") { return ind + "- [ ] " }
+    let k = 0
+    while k < len(t) and t[k].is_digit() { k += 1 }
+    if k > 0 { return ind + str(int(t[0..k]) + 1) + t[k..len(t)] }
+    m
+}
+
+fn combo_of(e) {
+    let k = e.key
+    let parts = []
+    if e.ctrl or e.meta { parts.push("ctrl") }
+    if e.alt { parts.push("alt") }
+    if e.shift and (len(k) > 1 or e.ctrl or e.alt or e.meta) { parts.push("shift") }
+    parts.push(if len(k) == 1 { k.lower() } else { k })
+    parts.join("+")
+}
+
+fn now_stamp() {
+    try { return proc::run("date", ["+%A, %B %-d, %Y %H:%M"], {"timeout": 2}).stdout.strip() } catch e { }
+    str(now())
+}
+
+fn transform_lines(q, f, name) {
+    let b = q.doc()
+    let r = b._sel_lines()
+    let a = [r[0], 0]
+    let z = [r[1], len(b.lines[r[1]])]
+    let lines = b.lines[r[0]..r[1] + 1]
+    let out = f(lines)
+    b.replace(a, z, out.join("\n"), "edit")
+    b.select(a, [r[0] + len(out) - 1, len(out[-1])])
+    b._after_edit()
+    q.say(name)
+}
+
+fn title_case(s) {
+    let out = ""
+    let start = true
+    for c in s.chars() {
+        out = out + (if start { c.upper() } else { c.lower() })
+        start = not (c.is_alpha() or c == "'" or c == "’")
+    }
+    out
+}
+
+fn transform_sel(q, f) {
+    let b = q.doc()
+    if not b.has_sel() { b.select_word(b.cur) }
+    let s = b.sel()
+    b.insert(f(b.sel_text()), "edit")
+    b.select(s[0], b.cur)
+}
+
+fn commands(q) {
+    let b = || q.doc()
+    [
+        {"id": "new", "label": "New document", "keys": "Ctrl+N", "run": || { q.new_doc(); q.focus = "text" }},
+        {"id": "open", "label": "Open…", "keys": "Ctrl+O", "run": || q.open_dialog()},
+        {"id": "recent", "label": "Open recent…", "keys": "Ctrl+R", "run": || q.recent_dialog()},
+        {"id": "save", "label": "Save", "keys": "Ctrl+S", "run": || q.save()},
+        {"id": "save_as", "label": "Save as…", "keys": "Ctrl+Shift+S", "run": || q.save_as()},
+        {"id": "save_all", "label": "Save all", "keys": "Ctrl+Alt+S", "run": || { q.save_all() }},
+        {"id": "close", "label": "Close document", "keys": "Ctrl+W", "run": || q.close_doc()},
+        {"id": "next", "label": "Next document", "keys": "Ctrl+Tab", "run": || q.switch(1)},
+        {"id": "prev", "label": "Previous document", "keys": "Ctrl+Shift+Tab", "run": || q.switch(-1)},
+        {"id": "palette", "label": "Command palette", "keys": "Ctrl+Shift+P", "run": || q.palette()},
+        {"id": "undo", "label": "Undo", "keys": "Ctrl+Z", "run": || { if not b().undo() { q.say("Nothing to undo") } }},
+        {"id": "redo", "label": "Redo", "keys": "Ctrl+Y", "run": || { if not b().redo() { q.say("Nothing to redo") } }},
+        {"id": "cut", "label": "Cut", "keys": "Ctrl+X", "run": || q.copy(true)},
+        {"id": "copy", "label": "Copy", "keys": "Ctrl+C", "run": || q.copy()},
+        {"id": "paste", "label": "Paste", "keys": "Ctrl+V", "run": || q.paste()},
+        {"id": "select_all", "label": "Select all", "keys": "Ctrl+A", "run": || b().select_all()},
+        {"id": "find", "label": "Find", "keys": "Ctrl+F", "run": || q.open_find()},
+        {"id": "replace", "label": "Find and replace", "keys": "Ctrl+H", "run": || q.open_find(true)},
+        {"id": "find_next", "label": "Find next", "keys": "F3", "run": || { if q.find_q.text == "" { q.open_find() } else { q.find_next() } }},
+        {"id": "find_prev", "label": "Find previous", "keys": "Shift+F3", "run": || q.find_next(true)},
+        {"id": "goto", "label": "Go to line…", "keys": "Ctrl+G", "run": || q.goto_dialog()},
+        {"id": "outline", "label": "Jump to heading…", "keys": "Ctrl+J", "run": || q.outline_dialog()},
+        {"id": "outline_panel", "label": "Show or hide the outline", "keys": "Ctrl+B", "run": || { q.show_outline = not q.show_outline }},
+        {"id": "focus", "label": "Focus mode (dim all but the current paragraph)", "keys": "F11", "run": || { q.focus_mode = not q.focus_mode; q.say(if q.focus_mode { "Focus mode · Esc leaves it" } else { "Focus mode off" }) }},
+        {"id": "typewriter", "label": "Typewriter scrolling (keep the line centred)", "keys": "Ctrl+Shift+T", "run": || { q.typewriter = not q.typewriter; q.say(if q.typewriter { "Typewriter scrolling on" } else { "Typewriter scrolling off" }) }},
+        {"id": "smart", "label": "Smart typography (“curly” quotes, — and …)", "keys": "Ctrl+Shift+Q", "run": || { q.smart = not q.smart; q.say(if q.smart { "Smart typography on" } else { "Smart typography off" }) }},
+        {"id": "theme", "label": "Next theme", "keys": "Ctrl+T", "run": || q.cycle_theme()},
+        {"id": "page", "label": "Page width (narrow, normal, wide, full)", "keys": "Ctrl+Shift+W", "run": || q.cycle_page()},
+        {"id": "mono", "label": "Typewriter font (monospace) on/off", "keys": "Ctrl+Shift+M", "run": || { q.mono = not q.mono }},
+        {"id": "markdown", "label": "Markdown look on/off for this document", "keys": "Ctrl+Shift+K", "run": || { let x = b(); x.lang = if x.lang == "markdown" { "text" } else { "markdown" }; q.say(if x.lang == "markdown" { "Markdown look on" } else { "Plain text" }) }},
+        {"id": "goal", "label": "Set a word goal…", "keys": "", "run": || q.goal_dialog()},
+        {"id": "zoom_in", "label": "Larger text", "keys": "Ctrl+=", "run": || q.zoom(1)},
+        {"id": "zoom_out", "label": "Smaller text", "keys": "Ctrl+-", "run": || q.zoom(-1)},
+        {"id": "zoom_reset", "label": "Reset text size", "keys": "Ctrl+0", "run": || q.zoom(0)},
+        {"id": "date", "label": "Insert date and time", "keys": "F5", "run": || b().insert(now_stamp(), "edit")},
+        {"id": "dup", "label": "Duplicate line", "keys": "Ctrl+Shift+D", "run": || b().duplicate_lines()},
+        {"id": "del_line", "label": "Delete line", "keys": "Ctrl+Shift+L", "run": || b().delete_lines()},
+        {"id": "upper", "label": "UPPERCASE", "keys": "", "run": || transform_sel(q, |s| s.upper())},
+        {"id": "lower", "label": "lowercase", "keys": "", "run": || transform_sel(q, |s| s.lower())},
+        {"id": "title", "label": "Title Case", "keys": "", "run": || transform_sel(q, title_case)},
+        {"id": "sort", "label": "Sort lines", "keys": "F9", "run": || transform_lines(q, |ls| ls.sorted(), "Sorted")},
+        {"id": "sort_ci", "label": "Sort lines (ignore case)", "keys": "", "run": || transform_lines(q, |ls| ls.sorted(|x| x.lower()), "Sorted")},
+        {"id": "reverse", "label": "Reverse lines", "keys": "", "run": || transform_lines(q, |ls| { let c = ls.copy(); c.reverse(); c }, "Reversed")},
+        {"id": "unique", "label": "Remove duplicate lines", "keys": "", "run": || transform_lines(q, |ls| { let seen = {}; let out = []; for l in ls { if not seen.get(l, false) { seen[l] = true; out.push(l) } }; out }, "Removed duplicates")},
+        {"id": "trim", "label": "Trim trailing spaces", "keys": "", "run": || transform_lines(q, |ls| ls.map(|l| l.rstrip()), "Trimmed")},
+        {"id": "join", "label": "Join lines", "keys": "Ctrl+Shift+J", "run": || transform_lines(q, |ls| [ls.map(|l| l.strip()).filter(|l| l != "").join(" ")], "Joined")},
+        {"id": "stats", "label": "Document statistics", "keys": "", "run": || { let s = q.stats(); q.say(f"{s.words} words · {s.chars} characters · {s.paras} paragraphs · about {s.minutes} min to read") }},
+        {"id": "quit", "label": "Quit", "keys": "Ctrl+Q", "run": || { if q.request_quit() { q.app.quit() } }},
+    ]
+}
+
+const SHORTCUTS = {
+    "ctrl+n": "new", "ctrl+o": "open", "ctrl+r": "recent", "ctrl+s": "save", "ctrl+shift+s": "save_as",
+    "ctrl+alt+s": "save_all", "ctrl+w": "close", "ctrl+Tab": "next", "ctrl+PageDown": "next",
+    "ctrl+shift+Tab": "prev", "ctrl+PageUp": "prev", "ctrl+shift+p": "palette", "F1": "palette",
+    "ctrl+z": "undo", "ctrl+y": "redo", "ctrl+shift+z": "redo", "ctrl+x": "cut", "ctrl+c": "copy",
+    "ctrl+v": "paste", "shift+Insert": "paste", "ctrl+a": "select_all", "ctrl+f": "find", "ctrl+h": "replace",
+    "F3": "find_next", "shift+F3": "find_prev", "ctrl+g": "goto", "ctrl+j": "outline", "ctrl+b": "outline_panel",
+    "F11": "focus", "ctrl+shift+f": "focus", "ctrl+shift+t": "typewriter", "ctrl+shift+q": "smart", "ctrl+t": "theme",
+    "ctrl+shift+w": "page", "ctrl+shift+m": "mono", "ctrl+shift+k": "markdown", "ctrl+=": "zoom_in",
+    "ctrl++": "zoom_in", "ctrl+shift+=": "zoom_in", "ctrl+-": "zoom_out", "ctrl+0": "zoom_reset", "F5": "date",
+    "ctrl+shift+d": "dup", "ctrl+shift+l": "del_line", "F9": "sort", "ctrl+shift+j": "join", "ctrl+q": "quit",
+}
+
+const TEXT_ONLY = ["undo", "redo", "cut", "copy", "paste", "select_all", "date", "dup", "del_line", "sort", "join"]
+
+fn shortcut(q, combo) {
+    let id = SHORTCUTS.get(combo)
+    if id == nil {
+        if combo.starts_with("ctrl+") and len(combo) == 6 and combo[5].is_digit() and combo[5] != "0" {
+            let i = int(combo[5]) - 1
+            return {"run": || { if i < len(q.docs) { q.active = i; q.focus = "text" } }}
+        }
+        return nil
+    }
+    if id in TEXT_ONLY and q.focus != "text" { return nil }
+    if q.focus == "overlay" and id != "palette" and id != "quit" { return nil }
+    for c in commands(q) { if c.id == id { return c } }
+    nil
+}
+
+fn overlay_hit(q, x, y) {
+    let g = q.overlay.get("geom")
+    if g == nil { return nil }
+    if x < g.x or x > g.x + g.w or y < g.y or y > g.y + g.h { return nil }
+    if y < g.list_y { return -1 }
+    let i = floor((y - g.list_y) / g.row_h) + g.first
+    if i < len(q.overlay.items) { i } else { -1 }
+}

@@ -1,0 +1,31 @@
+# Builds Quil and its tulpa-ui App for command-line arguments (main.rav, the tests and tools).
+
+import "tulpa-ui" as ui
+from "quil" import Quil, abs_path, VERSION
+from "view" import view
+
+fn make_quil(args, width = 1100, height = 760, session = true, state = "") {
+    let q = Quil(session_on: session and proc::env("QUIL_NO_SESSION", "") == "", state: state)
+    let app = ui.App(view: || view(q), title: "Quil", width: width, height: height,
+                     on_key: |e| q.on_key(e), on_close: || q.request_quit(), on_tick: |now| q.tick(now))
+    q.app = app
+    let files = []
+    for a in args {
+        if a == "--version" { print(f"quil {VERSION}"); exit(0) }
+        if a == "--help" or a == "-h" { print("usage: quil [FILE[:LINE]]...   (no files: reopen the last session)"); exit(0) }
+        if a == "--no-session" { q.session_on = false; continue }
+        files.push(a)
+    }
+    # settings always come back; documents only when no files were named
+    q.load_session(len(files) == 0)
+    for a in files {
+        let path = a
+        let line = nil
+        let parts = a.split(":")
+        if len(parts) == 2 and not os::exists(a) { try { line = int(parts[1]); path = parts[0] } catch e { } }
+        q.open(path, line)
+    }
+    if len(q.docs) == 0 { q.new_doc() }
+    q.update_title()
+    [q, app]
+}
